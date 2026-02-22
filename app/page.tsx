@@ -4,13 +4,79 @@ import Image from "next/image";
 import { useState, useRef } from "react";
 import { useRouter } from "next/navigation";
 
+/* ─── Flask segmentation backend (from .env.local) ─── */
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:5000";
+
 export default function Home() {
   const router = useRouter();
   const [uploadedImages, setUploadedImages] = useState<{
     [key: string]: string;
   }>({});
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processingStatus, setProcessingStatus] = useState("");
 
   const fileInputRefs = useRef<{ [key: string]: HTMLInputElement | null }>({});
+
+  /* ── Convert data URL to Blob for FormData ── */
+  const dataURLtoBlob = (dataUrl: string): Blob => {
+    const arr = dataUrl.split(",");
+    const mime = arr[0].match(/:(.*?);/)?.[1] || "image/png";
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) u8arr[n] = bstr.charCodeAt(n);
+    return new Blob([u8arr], { type: mime });
+  };
+
+  /* ── Segment all images then navigate ── */
+  const handleVisualize = async () => {
+    const imageCount = Object.keys(uploadedImages).length;
+    if (imageCount === 0) return;
+
+    setIsProcessing(true);
+    setProcessingStatus(`Segmenting ${imageCount} image${imageCount > 1 ? "s" : ""}…`);
+
+    try {
+      const nameToKey: { [key: string]: string } = {
+        "Front Wall": "front",
+        "Back Wall": "back",
+        "Left Wall": "left",
+        "Right Wall": "right",
+        Ceiling: "ceiling",
+      };
+
+      const fd = new FormData();
+      Object.entries(uploadedImages).forEach(([roomName, dataUrl]) => {
+        const key = nameToKey[roomName];
+        if (key) fd.append(key, dataURLtoBlob(dataUrl), `${key}.jpg`);
+      });
+
+      const res = await fetch(`${API_BASE}/api/batch-segment`, {
+        method: "POST",
+        body: fd,
+      });
+      const data = await res.json();
+
+      if (!data.success) throw new Error(data.error);
+
+      setProcessingStatus("Building showroom…");
+
+      // Store original images + segmentation results
+      localStorage.setItem("roomImages", JSON.stringify(uploadedImages));
+      localStorage.setItem("segResults", JSON.stringify(data.results));
+
+      router.push("/visualize");
+    } catch (e: unknown) {
+      console.error("Segmentation error:", e);
+      // Fallback: proceed without segmentation
+      localStorage.setItem("roomImages", JSON.stringify(uploadedImages));
+      localStorage.removeItem("segResults");
+      router.push("/visualize");
+    } finally {
+      setIsProcessing(false);
+      setProcessingStatus("");
+    }
+  };
 
   const handleFileUpload = (roomName: string, file: File) => {
     const reader = new FileReader();
@@ -178,20 +244,33 @@ export default function Home() {
               </div>
 
               <button 
-                onClick={() => {
-                  // Store uploaded images in localStorage
-                  localStorage.setItem("roomImages", JSON.stringify(uploadedImages));
-                  router.push("/visualize");
-                }}
-                className="flex items-center gap-2 rounded-full bg-red-500 px-8 py-4 font-semibold text-white transition-colors hover:bg-red-600"
+                onClick={handleVisualize}
+                disabled={isProcessing || Object.keys(uploadedImages).length === 0}
+                className={`flex items-center gap-2 rounded-full px-8 py-4 font-semibold text-white transition-colors ${
+                  isProcessing
+                    ? "bg-gray-600 cursor-not-allowed"
+                    : "bg-red-500 hover:bg-red-600"
+                }`}
               >
-                <Image
-                  src="/assets/button-icon.png"
-                  alt="Visualize"
-                  width={24}
-                  height={24}
-                />
-                Visualize Now
+                {isProcessing ? (
+                  <>
+                    <svg className="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                      <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                      <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+                    </svg>
+                    {processingStatus || "Processing…"}
+                  </>
+                ) : (
+                  <>
+                    <Image
+                      src="/assets/button-icon.png"
+                      alt="Visualize"
+                      width={24}
+                      height={24}
+                    />
+                    Segment &amp; Visualize
+                  </>
+                )}
               </button>
             </div>
 

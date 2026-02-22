@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import * as THREE from "three";
 
+/* ─── Flask segmentation backend (from .env.local) ─── */
+const API_BASE = process.env.NEXT_PUBLIC_API_BASE || "http://localhost:5000";
+
 export default function VisualizePage() {
   const containerRef = useRef<HTMLDivElement>(null);
   const router = useRouter();
@@ -11,9 +14,11 @@ export default function VisualizePage() {
   const [activeCategory, setActiveCategory] = useState("Walls");
   const [showWallSelector, setShowWallSelector] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<any>(null);
+  const [isApplyingTexture, setIsApplyingTexture] = useState(false);
   const [uploadedImages, setUploadedImages] = useState<{
     [key: string]: string;
   }>({});
+  const [segResults, setSegResults] = useState<any>(null);
   const [appliedTextures, setAppliedTextures] = useState<{
     [key: string]: number | null;
   }>({
@@ -115,8 +120,13 @@ export default function VisualizePage() {
       ? JSON.parse(storedImages)
       : {};
     
+    // Get segmentation results from localStorage
+    const storedSeg = localStorage.getItem("segResults");
+    const segData = storedSeg ? JSON.parse(storedSeg) : null;
+    
     // Store in state for later use
     setUploadedImages(uploadedImagesData);
+    setSegResults(segData);
 
     // Scene setup
     const scene = new THREE.Scene();
@@ -473,35 +483,114 @@ export default function VisualizePage() {
     }
   };
 
-  // Apply texture to specific surface
-  const applyTextureToSurface = (
+  /* ── Convert data URL to Blob ── */
+  const dataURLtoBlob = (dataUrl: string): Blob => {
+    const arr = dataUrl.split(",");
+    const mime = arr[0].match(/:(.*?);/)?.[1] || "image/png";
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) u8arr[n] = bstr.charCodeAt(n);
+    return new Blob([u8arr], { type: mime });
+  };
+
+  /* ── Map surface key → uploaded image key ── */
+  const surfaceToUploadKey = (surface: string): string => {
+    const map: { [key: string]: string } = {
+      leftWall: "Left Wall",
+      rightWall: "Right Wall",
+      frontWall: "Front Wall",
+      backWall: "Back Wall",
+      ceiling: "Ceiling",
+      floor: "Floor",
+    };
+    return map[surface] || surface;
+  };
+
+  /* ── Direct texture application (no segmentation) ── */
+  const applyTextureDirect = (
     surface: string,
     imageUrl: string,
     productId: number
   ) => {
     const textureLoader = new THREE.TextureLoader();
     const texture = textureLoader.load(imageUrl);
-
     const material = new THREE.MeshStandardMaterial({
       map: texture,
       roughness: 0.8,
       metalness: 0.2,
     });
-
     const meshKey = surface as keyof typeof meshRefs;
     if (meshRefs[meshKey]) {
-      // Dispose old material
       if (meshRefs[meshKey]!.material instanceof THREE.Material) {
         meshRefs[meshKey]!.material.dispose();
       }
-      // Apply new material
       meshRefs[meshKey]!.material = material;
+      setAppliedTextures((prev) => ({ ...prev, [surface]: productId }));
+    }
+  };
 
-      // Track applied texture
-      setAppliedTextures((prev) => ({
-        ...prev,
-        [surface]: productId,
-      }));
+  // Apply texture to specific surface (with segmentation if available)
+  const applyTextureToSurface = async (
+    surface: string,
+    imageUrl: string,
+    productId: number
+  ) => {
+    const meshKey = surface as keyof typeof meshRefs;
+    if (!meshRefs[meshKey]) return;
+
+    // Get the original room image for this surface
+    const uploadedImageKey = surfaceToUploadKey(surface);
+    const originalImage = uploadedImages[uploadedImageKey];
+
+    if (originalImage) {
+      // Try segmentation-based blending
+      setIsApplyingTexture(true);
+      try {
+        const fd = new FormData();
+        fd.append("image", dataURLtoBlob(originalImage), "room.jpg");
+
+        // Load product texture as blob
+        const texRes = await fetch(imageUrl);
+        const texBlob = await texRes.blob();
+        fd.append("texture", texBlob, "texture.jpg");
+
+        fd.append("target", surface.includes("floor") ? "floor" : "wall");
+        fd.append("blend", "multiply");
+        fd.append("opacity", "0.92");
+
+        const res = await fetch(`${API_BASE}/api/overlay`, {
+          method: "POST",
+          body: fd,
+        });
+        const data = await res.json();
+
+        if (!data.success) throw new Error(data.error);
+
+        // Use the blended result as texture
+        const blendedDataUrl = `data:image/png;base64,${data.result}`;
+        const textureLoader = new THREE.TextureLoader();
+        const texture = textureLoader.load(blendedDataUrl);
+        const material = new THREE.MeshStandardMaterial({
+          map: texture,
+          roughness: 0.8,
+          metalness: 0.2,
+        });
+
+        if (meshRefs[meshKey]!.material instanceof THREE.Material) {
+          meshRefs[meshKey]!.material.dispose();
+        }
+        meshRefs[meshKey]!.material = material;
+        setAppliedTextures((prev) => ({ ...prev, [surface]: productId }));
+      } catch (e) {
+        console.error("Segmentation overlay failed, using direct texture:", e);
+        applyTextureDirect(surface, imageUrl, productId);
+      } finally {
+        setIsApplyingTexture(false);
+      }
+    } else {
+      // No original image available, apply directly
+      applyTextureDirect(surface, imageUrl, productId);
     }
   };
 
@@ -925,6 +1014,20 @@ export default function VisualizePage() {
           Back
         </button>
       </div>
+
+      {/* Segmentation Processing Overlay */}
+      {isApplyingTexture && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/60 backdrop-blur-sm">
+          <div className="flex flex-col items-center gap-4 rounded-2xl bg-gray-900/90 px-10 py-8 shadow-2xl">
+            <svg className="animate-spin h-10 w-10 text-red-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+            </svg>
+            <p className="text-white text-lg font-semibold">Applying texture with AI segmentation…</p>
+            <p className="text-gray-400 text-sm">Blending texture onto detected surface</p>
+          </div>
+        </div>
+      )}
 
       {/* Wall Selector Modal */}
       {showWallSelector && (
